@@ -1,0 +1,41 @@
+# VeriVault - .gitignore
+# Only production-ready files are tracked.
+# Clone = ready to install as a WordPress plugin.
+
+# ── Frontend source & dev tooling (not needed in production) ──
+frontend/node_modules/
+frontend/src/
+frontend/tsconfig.json
+frontend/tsconfig.node.json
+frontend/vite.config.ts
+frontend/package.json
+frontend/pnpm-lock.yaml
+
+# Vite manifest (internal, not needed)
+assets/.vite/
+
+# ── Dev/test files ──
+test-mail.php
+
+# ── Environment ──
+.env
+.env.local
+.env.*.local
+
+# ── IDE / OS ──
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Logs ──
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# ── Storage (private uploads — created at runtime) ──
+storage/
