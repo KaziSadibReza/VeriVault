@@ -55,6 +55,13 @@ class OneDriveController {
             'callback'            => [ $this, 'resync_all' ],
             'permission_callback' => [ AuthMiddleware::class, 'admin_permission' ],
         ] );
+
+        // ── Cleanup local files (for switching to OneDrive-only) ──
+        register_rest_route( $this->ns, '/admin/onedrive/cleanup-local', [
+            'methods'             => 'POST',
+            'callback'            => [ $this, 'cleanup_local' ],
+            'permission_callback' => [ AuthMiddleware::class, 'admin_permission' ],
+        ] );
     }
 
     public function get_auth_url(): \WP_REST_Response|\WP_Error {
@@ -194,5 +201,44 @@ class OneDriveController {
 
         // Now run the normal sync
         return $this->sync_pending();
+    }
+
+    /**
+     * Cleanup local files for documents already synced to OneDrive.
+     * Used when switching to OneDrive-only mode.
+     */
+    public function cleanup_local(): \WP_REST_Response|\WP_Error {
+        if ( ! OneDriveService::is_connected() ) {
+            return new \WP_Error( 'not_connected', 'OneDrive is not connected.', [ 'status' => 400 ] );
+        }
+
+        global $wpdb;
+        $table = Schema::table( 'documents' );
+
+        // Only delete local files that have ALREADY been synced to OneDrive
+        $docs = $wpdb->get_results(
+            "SELECT id, file_path FROM {$table} WHERE onedrive_synced = 1 AND file_path != ''"
+        );
+
+        $cleaned = 0;
+        foreach ( $docs as $doc ) {
+            if ( ! empty( $doc->file_path ) && file_exists( $doc->file_path ) ) {
+                StorageService::delete( $doc->file_path );
+                $cleaned++;
+            }
+            // Clear the local path since file is on OneDrive only now
+            $wpdb->update( $table, [ 'file_path' => '' ], [ 'id' => $doc->id ] );
+        }
+
+        // Count docs NOT yet synced (these still need local files)
+        $unsynced = (int) $wpdb->get_var(
+            "SELECT COUNT(*) FROM {$table} WHERE onedrive_synced = 0 AND file_path != ''"
+        );
+
+        return new \WP_REST_Response( [
+            'success'  => true,
+            'cleaned'  => $cleaned,
+            'unsynced' => $unsynced,
+        ] );
     }
 }

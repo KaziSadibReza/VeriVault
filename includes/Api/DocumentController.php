@@ -81,6 +81,7 @@ class DocumentController {
         $limit      = min( 100, max( 1, (int) ( $request->get_param( 'per_page' ) ?? 20 ) ) );
         $offset     = ( $page - 1 ) * $limit;
         $project_id = (int) ( $request->get_param( 'project_id' ) ?? 0 );
+        $client_id  = (int) ( $request->get_param( 'client_id' ) ?? 0 );
         $status     = sanitize_text_field( $request->get_param( 'status' ) ?? '' );
         $category   = (int) ( $request->get_param( 'category_id' ) ?? 0 );
         $search     = sanitize_text_field( $request->get_param( 'search' ) ?? '' );
@@ -91,6 +92,10 @@ class DocumentController {
         if ( $project_id ) {
             $where .= ' AND d.project_id = %d';
             $args[] = $project_id;
+        }
+        if ( $client_id ) {
+            $where .= ' AND d.client_id = %d';
+            $args[] = $client_id;
         }
         if ( $status && in_array( $status, [ 'received', 'under_review', 'completed' ], true ) ) {
             $where .= ' AND d.status = %s';
@@ -204,7 +209,8 @@ class DocumentController {
 
     public function admin_delete( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
         global $wpdb;
-        $id = (int) $request['id'];
+        $id             = (int) $request['id'];
+        $delete_cloud   = (bool) $request->get_param( 'delete_onedrive' );
 
         $doc = $wpdb->get_row( $wpdb->prepare(
             "SELECT * FROM " . Schema::table( 'documents' ) . " WHERE id = %d", $id
@@ -214,13 +220,29 @@ class DocumentController {
             return new \WP_Error( 'not_found', 'Document not found.', [ 'status' => 404 ] );
         }
 
-        // Delete physical file
-        StorageService::delete( $doc->file_path );
+        $storage_mode = Schema::get_setting( 'storage_mode', 'local' );
 
-        // Delete record
+        // Delete local file (always, when exists)
+        if ( ! empty( $doc->file_path ) ) {
+            StorageService::delete( $doc->file_path );
+        }
+
+        // Delete from OneDrive when requested (onedrive-only mode) or hybrid won't delete cloud
+        if ( $delete_cloud && ( ! empty( $doc->onedrive_id ) || ! empty( $doc->onedrive_path ) ) ) {
+            if ( OneDriveService::is_connected() ) {
+                $result = OneDriveService::delete_file( $doc->onedrive_id ?? '', $doc->onedrive_path ?? '' );
+                if ( is_wp_error( $result ) ) {
+                    return $result;
+                }
+            }
+        }
+
+        // Delete DB record
         $wpdb->delete( Schema::table( 'documents' ), [ 'id' => $id ] );
 
-        return new \WP_REST_Response( [ 'success' => true ] );
+        NotificationService::log_activity( 'admin', get_current_user_id(), 'file_deleted', 'document', $id );
+
+        return new \WP_REST_Response( [ 'success' => true, 'cloud_deleted' => $delete_cloud ] );
     }
 
     public function admin_stats( \WP_REST_Request $request ): \WP_REST_Response {

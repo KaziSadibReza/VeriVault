@@ -175,6 +175,9 @@ class OneDriveService {
             return new \WP_Error( 'file_not_found', 'Local file not found.', [ 'status' => 404 ] );
         }
 
+        // Deduplicate: if a file already exists at this path, append -1, -2, etc.
+        $onedrive_path = self::deduplicate_path( $token, $onedrive_path );
+
         $file_size = filesize( $local_path );
 
         // For files < 4MB, use simple upload
@@ -184,6 +187,50 @@ class OneDriveService {
 
         // For larger files, use upload session
         return self::session_upload( $token, $local_path, $onedrive_path );
+    }
+
+    /**
+     * Check if a file exists at the given OneDrive path.
+     * If it does, append -1, -2, etc. to the filename until a free name is found.
+     */
+    private static function deduplicate_path( string $token, string $onedrive_path ): string {
+        $ext  = '';
+        $base = $onedrive_path;
+
+        // Split extension from the path
+        $dot_pos = strrpos( $onedrive_path, '.' );
+        $slash_pos = strrpos( $onedrive_path, '/' );
+        if ( $dot_pos !== false && $dot_pos > $slash_pos ) {
+            $base = substr( $onedrive_path, 0, $dot_pos );
+            $ext  = substr( $onedrive_path, $dot_pos ); // includes the dot
+        }
+
+        $candidate = $onedrive_path;
+        $counter   = 0;
+
+        while ( self::file_exists_on_onedrive( $token, $candidate ) ) {
+            $counter++;
+            $candidate = $base . '-' . $counter . $ext;
+        }
+
+        return $candidate;
+    }
+
+    /**
+     * Check whether a file exists at the given OneDrive path.
+     */
+    private static function file_exists_on_onedrive( string $token, string $path ): bool {
+        $encoded = implode( '/', array_map( 'rawurlencode', explode( '/', $path ) ) );
+        $url     = self::GRAPH_URL . "/me/drive/root:/{$encoded}";
+
+        $response = wp_remote_get( $url, [
+            'headers' => [ 'Authorization' => 'Bearer ' . $token ],
+            'timeout' => 10,
+        ] );
+
+        if ( is_wp_error( $response ) ) return false;
+
+        return wp_remote_retrieve_response_code( $response ) === 200;
     }
 
     /**
@@ -328,6 +375,45 @@ class OneDriveService {
     }
 
     /**
+     * Delete a file from OneDrive by item ID or path.
+     *
+     * @param  string $onedrive_id   The item ID (preferred)
+     * @param  string $onedrive_path Fallback path
+     * @return true|\WP_Error
+     */
+    public static function delete_file( string $onedrive_id, string $onedrive_path = '' ): true|\WP_Error {
+        $token = self::get_access_token();
+        if ( is_wp_error( $token ) ) return $token;
+
+        if ( ! empty( $onedrive_id ) ) {
+            $url = self::GRAPH_URL . "/me/drive/items/{$onedrive_id}";
+        } elseif ( ! empty( $onedrive_path ) ) {
+            $encoded = implode( '/', array_map( 'rawurlencode', explode( '/', $onedrive_path ) ) );
+            $url = self::GRAPH_URL . "/me/drive/root:/{$encoded}";
+        } else {
+            return new \WP_Error( 'no_onedrive_ref', 'No OneDrive reference for this document.', [ 'status' => 404 ] );
+        }
+
+        $response = wp_remote_request( $url, [
+            'method'  => 'DELETE',
+            'headers' => [ 'Authorization' => 'Bearer ' . $token ],
+            'timeout' => 30,
+        ] );
+
+        if ( is_wp_error( $response ) ) return $response;
+
+        $code = wp_remote_retrieve_response_code( $response );
+
+        // 204 No Content = success, 404 = already gone (still success)
+        if ( $code === 204 || $code === 404 ) {
+            return true;
+        }
+
+        $body = json_decode( wp_remote_retrieve_body( $response ), true );
+        return new \WP_Error( 'delete_failed', $body['error']['message'] ?? 'Failed to delete from OneDrive.', [ 'status' => $code ] );
+    }
+
+    /**
      * Download a file from OneDrive and stream it to the browser.
      *
      * @param  string $onedrive_id   The OneDrive item ID
@@ -424,13 +510,21 @@ class OneDriveService {
             return $upload_result;
         }
 
+        // Use the actual path from OneDrive (may differ if deduplicated)
+        $actual_path = $onedrive_path;
+        if ( ! empty( $upload_result['parentReference']['path'] ) && ! empty( $upload_result['name'] ) ) {
+            // parentReference.path looks like "/drive/root:/VeriVault/Project/Client/Category"
+            $parent = preg_replace( '#^/drive/root:/?#', '', $upload_result['parentReference']['path'] );
+            $actual_path = $parent . '/' . $upload_result['name'];
+        }
+
         // Update document record
         global $wpdb;
         $wpdb->update(
             Schema::table( 'documents' ),
             [
                 'onedrive_synced' => 1,
-                'onedrive_path'   => $onedrive_path,
+                'onedrive_path'   => $actual_path,
                 'onedrive_id'     => $upload_result['id'] ?? '',
             ],
             [ 'id' => $document->id ]
