@@ -165,7 +165,7 @@ class Schema {
         dbDelta( "CREATE TABLE {$prefix}settings (
             id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
             setting_key VARCHAR(255)    NOT NULL,
-            setting_val LONGTEXT        DEFAULT '',
+            setting_val LONGTEXT        NOT NULL,
             PRIMARY KEY (id),
             UNIQUE KEY setting_key (setting_key)
         ) {$charset};" );
