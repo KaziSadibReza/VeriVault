@@ -147,6 +147,7 @@ class Schema {
             file_path       TEXT            NOT NULL,
             file_size       BIGINT UNSIGNED NOT NULL DEFAULT 0,
             mime_type       VARCHAR(100)    DEFAULT '',
+            uploaded_by     VARCHAR(20)     NOT NULL DEFAULT 'client',
             status          VARCHAR(20)     NOT NULL DEFAULT 'received',
             upload_ip       VARCHAR(45)     DEFAULT '',
             onedrive_synced TINYINT(1)      NOT NULL DEFAULT 0,

@@ -153,4 +153,56 @@ class StorageService {
             $filename
         );
     }
+
+    /**
+     * Store an admin-uploaded file.
+     * Path: /verivault-storage/{project_id}/{client_folder}/{category}/admin/
+     */
+    public static function store_admin( array $file, int $project_id, string $category_slug, string $client_folder ): array|\WP_Error {
+        $validation = self::validate_file( $file );
+        if ( is_wp_error( $validation ) ) {
+            return $validation;
+        }
+
+        $relative_dir = sprintf( '%d/%s/%s/admin', $project_id, $client_folder, sanitize_file_name( $category_slug ) );
+        $full_dir     = trailingslashit( VERIVAULT_STORAGE_DIR ) . $relative_dir;
+
+        if ( ! file_exists( $full_dir ) ) {
+            wp_mkdir_p( $full_dir );
+            if ( ! file_exists( $full_dir . '/.htaccess' ) ) {
+                file_put_contents( $full_dir . '/.htaccess', "Order deny,allow\nDeny from all\n" );
+            }
+        }
+
+        $ext         = strtolower( pathinfo( $file['name'], PATHINFO_EXTENSION ) );
+        $stored_name = wp_generate_uuid4() . '.' . $ext;
+        $file_path   = $full_dir . '/' . $stored_name;
+
+        if ( ! move_uploaded_file( $file['tmp_name'], $file_path ) ) {
+            return new \WP_Error( 'upload_failed', 'Failed to move uploaded file.', [ 'status' => 500 ] );
+        }
+
+        return [
+            'stored_name' => $stored_name,
+            'file_path'   => $file_path,
+            'file_size'   => $file['size'],
+            'mime_type'    => $file['type'],
+        ];
+    }
+
+    /**
+     * OneDrive path for admin-uploaded files.
+     * Structure: {Root}/{Project}/{ClientFolder}/{Category}/admin/filename
+     */
+    public static function get_onedrive_path_admin( string $project_name, string $client_folder, string $category_name, string $filename ): string {
+        $root = Schema::get_setting( 'onedrive_root_folder', 'VeriVault' );
+        return sprintf(
+            '%s/%s/%s/%s/admin/%s',
+            sanitize_file_name( $root ),
+            sanitize_file_name( $project_name ),
+            $client_folder,
+            sanitize_file_name( $category_name ),
+            $filename
+        );
+    }
 }

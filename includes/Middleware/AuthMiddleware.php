@@ -13,11 +13,15 @@ class AuthMiddleware {
      */
     public static function authenticate( \WP_REST_Request $request ): object {
         $header = $request->get_header( 'X-VeriVault-Token' );
-        if ( empty( $header ) ) {
+        // Also accept token as query parameter (for download links)
+        $token_param = $request->get_param( 'token' );
+        $raw = $header ?: $token_param;
+
+        if ( empty( $raw ) ) {
             return new \WP_Error( 'no_token', 'Authentication token required.', [ 'status' => 401 ] );
         }
 
-        $token = sanitize_text_field( $header );
+        $token = sanitize_text_field( $raw );
 
         global $wpdb;
         $tokens_table  = Schema::table( 'auth_tokens' );

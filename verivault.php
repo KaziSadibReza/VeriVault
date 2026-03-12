@@ -283,7 +283,7 @@ final class VeriVault {
      */
     public function maybe_run_migrations(): void {
         $db_version = get_option( 'verivault_db_version', '0' );
-        if ( version_compare( $db_version, '1.5', '>=' ) ) {
+        if ( version_compare( $db_version, '1.6', '>=' ) ) {
             return;
         }
 
@@ -328,7 +328,14 @@ final class VeriVault {
             $wpdb->query( "ALTER TABLE {$clients_table} ADD COLUMN password_setup_expires DATETIME DEFAULT NULL AFTER password_setup_token" );
         }
 
-        update_option( 'verivault_db_version', '1.5' );
+        // v1.6: Add uploaded_by column to documents
+        $docs_table = $wpdb->prefix . 'vv_documents';
+        $uploaded_by_col = $wpdb->get_results( "SHOW COLUMNS FROM {$docs_table} LIKE 'uploaded_by'" );
+        if ( empty( $uploaded_by_col ) ) {
+            $wpdb->query( "ALTER TABLE {$docs_table} ADD COLUMN uploaded_by VARCHAR(20) NOT NULL DEFAULT 'client' AFTER mime_type" );
+        }
+
+        update_option( 'verivault_db_version', '1.6' );
     }
 
     public function plugin_links( array $links ): array {

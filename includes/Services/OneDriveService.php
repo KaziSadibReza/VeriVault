@@ -532,4 +532,45 @@ class OneDriveService {
 
         return true;
     }
+
+    /**
+     * Sync an admin-uploaded document to OneDrive.
+     * Uses the admin subfolder path: {Root}/{Project}/admin/{Category}/
+     */
+    public static function sync_document_admin( object $document, string $project_name, string $client_folder, string $category_name ): bool|\WP_Error {
+        $onedrive_path = StorageService::get_onedrive_path_admin(
+            $project_name,
+            $client_folder,
+            $category_name,
+            $document->original_name
+        );
+
+        $folder_path = dirname( $onedrive_path );
+        $folder      = self::ensure_folder( $folder_path );
+        if ( is_wp_error( $folder ) ) return $folder;
+
+        $upload_result = self::upload_file( $document->file_path, $onedrive_path );
+        if ( $upload_result instanceof \WP_Error ) {
+            return $upload_result;
+        }
+
+        $actual_path = $onedrive_path;
+        if ( ! empty( $upload_result['parentReference']['path'] ) && ! empty( $upload_result['name'] ) ) {
+            $parent      = preg_replace( '#^/drive/root:/?#', '', $upload_result['parentReference']['path'] );
+            $actual_path = $parent . '/' . $upload_result['name'];
+        }
+
+        global $wpdb;
+        $wpdb->update(
+            Schema::table( 'documents' ),
+            [
+                'onedrive_synced' => 1,
+                'onedrive_path'   => $actual_path,
+                'onedrive_id'     => $upload_result['id'] ?? '',
+            ],
+            [ 'id' => $document->id ]
+        );
+
+        return true;
+    }
 }

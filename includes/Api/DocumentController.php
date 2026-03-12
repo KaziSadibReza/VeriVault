@@ -70,6 +70,27 @@ class DocumentController {
             'callback'            => [ $this, 'portal_upload' ],
             'permission_callback' => [ AuthMiddleware::class, 'portal_permission' ],
         ] );
+
+        // ── Portal: Check duplicate filenames ──
+        register_rest_route( $this->ns, '/portal/projects/(?P<project_id>\d+)/check-duplicates', [
+            'methods'             => 'POST',
+            'callback'            => [ $this, 'portal_check_duplicates' ],
+            'permission_callback' => [ AuthMiddleware::class, 'portal_permission' ],
+        ] );
+
+        // ── Portal: Download admin-uploaded document ──
+        register_rest_route( $this->ns, '/portal/documents/(?P<id>\d+)/download', [
+            'methods'             => 'GET',
+            'callback'            => [ $this, 'portal_download' ],
+            'permission_callback' => [ AuthMiddleware::class, 'portal_permission' ],
+        ] );
+
+        // ── Admin: Upload document for a client ──
+        register_rest_route( $this->ns, '/admin/projects/(?P<project_id>\d+)/upload', [
+            'methods'             => 'POST',
+            'callback'            => [ $this, 'admin_upload' ],
+            'permission_callback' => [ AuthMiddleware::class, 'admin_permission' ],
+        ] );
     }
 
     /* ─── Admin Handlers ────────────────────────────────────── */
@@ -324,6 +345,7 @@ class DocumentController {
             return new \WP_Error( 'no_access', 'Access denied.', [ 'status' => 403 ] );
         }
 
+        // Show client's own docs + admin-uploaded docs for this client
         $where = 'd.project_id = %d AND d.client_id = %d';
         $args  = [ $project_id, $client->id ];
 
@@ -333,7 +355,8 @@ class DocumentController {
         }
 
         $docs = $wpdb->get_results( $wpdb->prepare(
-            "SELECT d.id, d.original_name, d.status, d.created_at, cat.name AS category_name
+            "SELECT d.id, d.original_name, d.status, d.created_at, d.uploaded_by,
+                    cat.name AS category_name
              FROM " . Schema::table( 'documents' ) . " d
              LEFT JOIN " . Schema::table( 'categories' ) . " cat ON cat.id = d.category_id
              WHERE {$where}
@@ -341,7 +364,6 @@ class DocumentController {
             ...$args
         ) );
 
-        // Customers can only see metadata, NOT download
         return new \WP_REST_Response( array_map( function ( $d ) {
             return [
                 'id'            => (int) $d->id,
@@ -349,6 +371,8 @@ class DocumentController {
                 'category'      => $d->category_name,
                 'status'        => $d->status,
                 'upload_date'   => $d->created_at,
+                'uploaded_by'   => $d->uploaded_by ?? 'client',
+                'downloadable'  => ( $d->uploaded_by ?? 'client' ) === 'admin',
             ];
         }, $docs ) );
     }
@@ -488,6 +512,233 @@ class DocumentController {
         ], 201 );
     }
 
+    /* ─── Portal: Check Duplicates ──────────────────────────── */
+
+    public function portal_check_duplicates( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
+        global $wpdb;
+        $client     = AuthMiddleware::get_client( $request );
+        $project_id = (int) $request['project_id'];
+        $cat_id     = (int) $request->get_param( 'category_id' );
+        $filenames  = $request->get_param( 'filenames' );
+
+        if ( ! is_array( $filenames ) || empty( $filenames ) ) {
+            return new \WP_REST_Response( [ 'duplicates' => [] ] );
+        }
+
+        // Verify access
+        $access = $wpdb->get_var( $wpdb->prepare(
+            "SELECT id FROM " . Schema::table( 'project_clients' ) . " WHERE project_id = %d AND client_id = %d",
+            $project_id, $client->id
+        ) );
+
+        if ( ! $access ) {
+            return new \WP_Error( 'no_access', 'Access denied.', [ 'status' => 403 ] );
+        }
+
+        // Sanitize filenames
+        $sanitized = array_map( 'sanitize_file_name', array_slice( $filenames, 0, 50 ) );
+        $placeholders = implode( ',', array_fill( 0, count( $sanitized ), '%s' ) );
+
+        $existing = $wpdb->get_col( $wpdb->prepare(
+            "SELECT original_name FROM " . Schema::table( 'documents' ) .
+            " WHERE project_id = %d AND category_id = %d AND client_id = %d AND original_name IN ({$placeholders})",
+            $project_id, $cat_id, $client->id, ...$sanitized
+        ) );
+
+        return new \WP_REST_Response( [ 'duplicates' => $existing ] );
+    }
+
+    /* ─── Portal: Download admin-uploaded document ──────────── */
+
+    public function portal_download( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
+        global $wpdb;
+        $client = AuthMiddleware::get_client( $request );
+        $id     = (int) $request['id'];
+
+        $doc = $wpdb->get_row( $wpdb->prepare(
+            "SELECT * FROM " . Schema::table( 'documents' ) . " WHERE id = %d", $id
+        ) );
+
+        if ( ! $doc ) {
+            return new \WP_Error( 'not_found', 'Document not found.', [ 'status' => 404 ] );
+        }
+
+        // Only admin-uploaded documents are downloadable by portal users
+        if ( ( $doc->uploaded_by ?? 'client' ) !== 'admin' ) {
+            return new \WP_Error( 'forbidden', 'This document is not available for download.', [ 'status' => 403 ] );
+        }
+
+        // Verify the client has access to this project
+        $access = $wpdb->get_var( $wpdb->prepare(
+            "SELECT id FROM " . Schema::table( 'project_clients' ) . " WHERE project_id = %d AND client_id = %d",
+            $doc->project_id, $client->id
+        ) );
+
+        if ( ! $access ) {
+            return new \WP_Error( 'no_access', 'Access denied.', [ 'status' => 403 ] );
+        }
+
+        // Try local file first
+        if ( ! empty( $doc->file_path ) && file_exists( $doc->file_path ) ) {
+            StorageService::read( $doc->file_path );
+            exit;
+        }
+
+        // Fallback to OneDrive
+        if ( ! empty( $doc->onedrive_path ) && OneDriveService::is_connected() ) {
+            $result = OneDriveService::download_file(
+                $doc->onedrive_id ?? '',
+                $doc->onedrive_path ?? '',
+                $doc->original_name
+            );
+            if ( is_wp_error( $result ) ) return $result;
+            exit;
+        }
+
+        return new \WP_Error( 'file_missing', 'File not found.', [ 'status' => 404 ] );
+    }
+
+    /* ─── Admin: Upload document for a project ──────────────── */
+
+    public function admin_upload( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
+        global $wpdb;
+        $project_id = (int) $request['project_id'];
+        $cat_id     = (int) $request->get_param( 'category_id' );
+        $client_id  = (int) $request->get_param( 'client_id' );
+
+        // Verify project exists
+        $project = $wpdb->get_row( $wpdb->prepare(
+            "SELECT * FROM " . Schema::table( 'projects' ) . " WHERE id = %d", $project_id
+        ) );
+        if ( ! $project ) {
+            return new \WP_Error( 'not_found', 'Project not found.', [ 'status' => 404 ] );
+        }
+
+        // Verify category exists
+        $category = $wpdb->get_row( $wpdb->prepare(
+            "SELECT * FROM " . Schema::table( 'categories' ) . " WHERE id = %d", $cat_id
+        ) );
+        if ( ! $category ) {
+            return new \WP_Error( 'invalid_category', 'Invalid document category.', [ 'status' => 400 ] );
+        }
+
+        // Verify client exists and is assigned to project
+        $client = $wpdb->get_row( $wpdb->prepare(
+            "SELECT c.* FROM " . Schema::table( 'clients' ) . " c
+             INNER JOIN " . Schema::table( 'project_clients' ) . " pc ON pc.client_id = c.id
+             WHERE c.id = %d AND pc.project_id = %d",
+            $client_id, $project_id
+        ) );
+        if ( ! $client ) {
+            return new \WP_Error( 'invalid_client', 'Client not found or not assigned to this project.', [ 'status' => 400 ] );
+        }
+
+        // Handle file upload
+        $files = $request->get_file_params();
+        if ( empty( $files['file'] ) ) {
+            return new \WP_Error( 'no_file', 'No file provided.', [ 'status' => 400 ] );
+        }
+
+        $file = $files['file'];
+        $storage_mode = Schema::get_setting( 'storage_mode', 'local' );
+
+        $client_folder = StorageService::client_folder_name( $client->name, $client->email );
+
+        if ( $storage_mode === 'onedrive' && OneDriveService::is_connected() ) {
+            // Direct upload to OneDrive — admin subfolder inside client's category
+            $onedrive_path = StorageService::get_onedrive_path_admin(
+                $project->name, $client_folder, $category->name, $file['name']
+            );
+
+            $result = OneDriveService::upload_file( $file['tmp_name'], $onedrive_path );
+            if ( $result instanceof \WP_Error ) {
+                return new \WP_Error( 'upload_failed', $result->get_error_message(), [ 'status' => 500 ] );
+            }
+
+            $wpdb->insert( Schema::table( 'documents' ), [
+                'project_id'      => $project_id,
+                'category_id'     => $cat_id,
+                'client_id'       => $client_id,
+                'original_name'   => sanitize_file_name( $file['name'] ),
+                'stored_name'     => '',
+                'file_path'       => '',
+                'file_size'       => $file['size'],
+                'mime_type'       => $file['type'],
+                'status'          => 'received',
+                'uploaded_by'     => 'admin',
+                'upload_ip'       => '',
+                'onedrive_synced' => 1,
+                'onedrive_path'   => $onedrive_path,
+                'onedrive_id'     => $result['id'] ?? '',
+            ] );
+
+            $doc_id = $wpdb->insert_id;
+        } else {
+            // Local storage — admin subfolder
+            $stored = StorageService::store_admin( $file, $project_id, $category->slug, $client_folder );
+            if ( $stored instanceof \WP_Error ) {
+                return new \WP_Error( 'upload_failed', $stored->get_error_message(), [ 'status' => 500 ] );
+            }
+
+            $wpdb->insert( Schema::table( 'documents' ), [
+                'project_id'    => $project_id,
+                'category_id'   => $cat_id,
+                'client_id'     => $client_id,
+                'original_name' => sanitize_file_name( $file['name'] ),
+                'stored_name'   => $stored['stored_name'],
+                'file_path'     => $stored['file_path'],
+                'file_size'     => $stored['file_size'],
+                'mime_type'     => $stored['mime_type'],
+                'status'        => 'received',
+                'uploaded_by'   => 'admin',
+                'upload_ip'     => '',
+            ] );
+
+            $doc_id = $wpdb->insert_id;
+
+            // Hybrid mode: sync to OneDrive
+            if ( $storage_mode === 'hybrid' && OneDriveService::is_connected() ) {
+                $doc_obj = $wpdb->get_row( $wpdb->prepare(
+                    "SELECT * FROM " . Schema::table( 'documents' ) . " WHERE id = %d", $doc_id
+                ) );
+                if ( $doc_obj ) {
+                    OneDriveService::sync_document_admin( $doc_obj, $project->name, $client_folder, $category->name );
+                }
+            }
+        }
+
+        // Log activity
+        NotificationService::log_activity( 'admin', get_current_user_id(), 'admin_file_uploaded', 'document', $doc_id, [
+            'project'  => $project->name,
+            'category' => $category->name,
+            'filename' => $file['name'],
+            'client'   => $client->name,
+        ] );
+
+        // Send email notification to client
+        NotificationService::on_admin_upload( [
+            'project_name'  => $project->name,
+            'category_name' => $category->name,
+            'original_name' => $file['name'],
+            'upload_date'   => gmdate( 'Y-m-d H:i:s' ),
+            'client_name'   => $client->name,
+            'client_email'  => $client->email,
+        ] );
+
+        return new \WP_REST_Response( [
+            'success'  => true,
+            'message'  => 'Document uploaded for client.',
+            'document' => [
+                'id'          => $doc_id,
+                'file_name'   => sanitize_file_name( $file['name'] ),
+                'category'    => $category->name,
+                'status'      => 'received',
+                'uploaded_by' => 'admin',
+                'upload_date' => gmdate( 'Y-m-d H:i:s' ),
+            ],
+        ], 201 );
+    }
+
     /* ─── Helpers ───────────────────────────────────────────── */
 
     private function format_document_admin( object $d ): array {
@@ -505,6 +756,7 @@ class DocumentController {
             'file_size_human' => size_format( (int) $d->file_size ),
             'mime_type'       => $d->mime_type,
             'status'          => $d->status,
+            'uploaded_by'     => $d->uploaded_by ?? 'client',
             'upload_ip'       => $d->upload_ip,
             'onedrive_synced' => (bool) $d->onedrive_synced,
             'created_at'      => $d->created_at,
